@@ -1,5 +1,5 @@
 OUT_DIR := out
-TARGET := $(OUT_DIR)/main
+TARGET := $(OUT_DIR)/retroc
 
 all: $(TARGET)
 

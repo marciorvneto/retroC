@@ -85,10 +85,28 @@ Molecule *create_molecule(Arena *a, const char *name) {
   Molecule *m = arena_alloc(a, sizeof(Molecule));
   m->name = name;
   m->bonds = arena_alloc(a, sizeof(Bond) * DEFAULT_BOND_ARRAY_SIZE);
-  m->atoms = arena_alloc(a, sizeof(Atom) * DEFAULT_ATOMS_ARRAY_SIZE);
+  m->atoms = arena_alloc(a, sizeof(Atom *) * DEFAULT_ATOMS_ARRAY_SIZE);
   m->atoms_count = 0;
   m->bonds_count = 0;
   return m;
+}
+
+Molecule *clone_molecule(Arena *a, Molecule *original, const char *clone_name) {
+  assert(original->atoms_count <= DEFAULT_ATOMS_ARRAY_SIZE);
+  assert(original->bonds_count <= DEFAULT_BOND_ARRAY_SIZE);
+  Molecule *new_molecule = create_molecule(a, clone_name);
+  new_molecule->atoms_count = original->atoms_count;
+  for (size_t a_idx = 0; a_idx < original->atoms_count; a_idx++) {
+    // This is fine because all atoms have been preallocated at the
+    // start of the program and only get freed after it ends. Atoms
+    // are shared.
+    new_molecule->atoms[a_idx] = original->atoms[a_idx];
+  }
+  new_molecule->bonds_count = original->bonds_count;
+  for (size_t b_idx = 0; b_idx < original->bonds_count; b_idx++) {
+    new_molecule->bonds[b_idx] = original->bonds[b_idx];
+  }
+  return new_molecule;
 }
 
 void push_atom(Molecule *m, Atom *atom) {
@@ -285,16 +303,26 @@ void print_molecule(Molecule *m) {
 //
 //==============================
 
+// For now let's assume that every transform step
+// changes the order of a bond. Maybe extend this later
+// if necessary. Change this into a tagged union?
+typedef struct {
+  size_t bond_index;
+  int new_order;
+} TransformStep;
+
+#define MAX_TRANSFORM_STEPS 16
 typedef struct {
   const char *name;
   Molecule *pattern;
-  const char *left_fragment;
-  const char *right_fragment;
+  TransformStep steps[MAX_TRANSFORM_STEPS];
+  size_t steps_count;
 } Transform;
 
 #define MAX_PATTERN_SIZE 128
 typedef struct {
-  int pattern_to_target[MAX_PATTERN_SIZE];
+  int pattern_atom_to_target[MAX_PATTERN_SIZE];
+  int pattern_bond_to_target[MAX_PATTERN_SIZE];
 } MatchMap;
 
 int match_subgraph_from(Molecule *target, Molecule *pattern, MatchMap *match,
@@ -316,14 +344,16 @@ int match_subgraph_from(Molecule *target, Molecule *pattern, MatchMap *match,
 
       if (target_bond_a == pattern_bond_a && target_bond_b == pattern_bond_b) {
         found = 1;
-        match->pattern_to_target[pattern_bond.atom_a] = target_bond.atom_a;
-        match->pattern_to_target[pattern_bond.atom_b] = target_bond.atom_b;
+        match->pattern_bond_to_target[pb_idx] = tb_idx;
+        match->pattern_atom_to_target[pattern_bond.atom_a] = target_bond.atom_a;
+        match->pattern_atom_to_target[pattern_bond.atom_b] = target_bond.atom_b;
         break;
       }
       if (target_bond_a == pattern_bond_b && target_bond_b == pattern_bond_a) {
         found = 1;
-        match->pattern_to_target[pattern_bond.atom_a] = target_bond.atom_b;
-        match->pattern_to_target[pattern_bond.atom_b] = target_bond.atom_a;
+        match->pattern_bond_to_target[pb_idx] = tb_idx;
+        match->pattern_atom_to_target[pattern_bond.atom_a] = target_bond.atom_b;
+        match->pattern_atom_to_target[pattern_bond.atom_b] = target_bond.atom_a;
         break;
       }
     }
@@ -336,7 +366,8 @@ int match_subgraph_from(Molecule *target, Molecule *pattern, MatchMap *match,
 int match_subgraph(Molecule *target, Molecule *pattern, MatchMap *out_match) {
   for (size_t t_idx = 0; t_idx < target->atoms_count; t_idx++) {
     for (size_t i = 0; i < MAX_PATTERN_SIZE; i++) {
-      out_match->pattern_to_target[i] = -1;
+      out_match->pattern_atom_to_target[i] = -1;
+      out_match->pattern_bond_to_target[i] = -1;
     }
     if (match_subgraph_from(target, pattern, out_match, 0, t_idx)) {
       return 1;
@@ -352,7 +383,7 @@ int match_subgraph(Molecule *target, Molecule *pattern, MatchMap *out_match) {
 //==============================
 
 #define MAX_NUM_FRAGMENTS 16
-typedef struct {
+typedef struct PathwayNode {
   Molecule *precursor;
   Transform *transform;
   struct PathwayNode *children[MAX_NUM_FRAGMENTS];
@@ -366,24 +397,88 @@ PathwayNode *pathway_node_create(Arena *a, Molecule *m) {
   return node;
 }
 
-void molecule_broken_bond_dfs(Molecule *m, int atom_idx, int broken_a,
-                              int broken_b, int *visited) {
-  visited[atom_idx] = 1;
+int find_molecule_ccs_dfs(Molecule *m, int *ccs, size_t *num_ccs,
+                          size_t start) {
+  assert(m->atoms_count <= DEFAULT_ATOMS_ARRAY_SIZE);
+  if (ccs[start] >= 0)
+    return 0;
+  ccs[start] = *num_ccs;
+  for (size_t b_idx = 0; b_idx < m->bonds_count; b_idx++) {
+    Bond b = m->bonds[b_idx];
+    if (b.order == 0)
+      continue;
+    if (start == b.atom_b) {
+      find_molecule_ccs_dfs(m, ccs, num_ccs, b.atom_a);
+    }
+    if (start == b.atom_a) {
+      find_molecule_ccs_dfs(m, ccs, num_ccs, b.atom_b);
+    }
+  }
+  return 1;
 }
 
+void split_molecule_ccs(Arena *a, PathwayNode *node, Molecule *m, int *ccs,
+                        int num_ccs) {
+  // Split the molecule based on the ccs
+
+  int old_to_new_index[DEFAULT_ATOMS_ARRAY_SIZE];
+
+  for (size_t cc_idx = 0; cc_idx < num_ccs; cc_idx++) {
+    char *buf = arena_alloc(a, 256);
+    sprintf(buf, "%s:%zu", m->name, cc_idx);
+    Molecule *child = create_molecule(a, buf);
+
+    size_t new_index = 0;
+    for (size_t a_idx = 0; a_idx < m->atoms_count; a_idx++) {
+      if (ccs[a_idx] != cc_idx)
+        continue;
+      child->atoms[child->atoms_count++] = m->atoms[a_idx];
+      old_to_new_index[a_idx] = new_index++;
+    }
+
+    for (size_t b_idx = 0; b_idx < m->bonds_count; b_idx++) {
+      Bond b = m->bonds[b_idx];
+      if (ccs[b.atom_b] != cc_idx || ccs[b.atom_a] != cc_idx)
+        continue;
+      Bond new_bond = b;
+      new_bond.atom_a = old_to_new_index[b.atom_a];
+      new_bond.atom_b = old_to_new_index[b.atom_b];
+      child->bonds[child->bonds_count++] = new_bond;
+    }
+    PathwayNode *child_node = pathway_node_create(a, child);
+    node->children[node->children_count++] = child_node;
+  }
+}
+
+void apply_transform_step(Arena *a, Molecule *precursor, TransformStep *step,
+                          MatchMap *matches) {
+  size_t bond_index = step->bond_index;
+  int new_order = step->new_order;
+  precursor->bonds[matches->pattern_bond_to_target[bond_index]].order =
+      new_order;
+}
 void apply_transform(Arena *a, PathwayNode *node, Transform *transform,
                      MatchMap *matches) {
   Molecule *precursor = node->precursor;
   node->transform = transform;
-  // Bond bond = node->precursor->bonds[transform->bond_to_break];
 
-  int visited_a[DEFAULT_ATOMS_ARRAY_SIZE] = {0};
-  int visited_b[DEFAULT_ATOMS_ARRAY_SIZE] = {0};
+  Molecule *temp_clone = clone_molecule(a, precursor, precursor->name);
+  for (size_t i = 0; i < transform->steps_count; i++) {
+    TransformStep step = transform->steps[i];
+    apply_transform_step(a, temp_clone, &step, matches);
+  }
 
-  // molecule_broken_bond_dfs(precursor, bond.atom_a, bond.atom_a, bond.atom_b,
-  //                          visited_a);
-  // molecule_broken_bond_dfs(precursor, bond.atom_b, bond.atom_a, bond.atom_b,
-  //                          visited_b);
+  int ccs[DEFAULT_ATOMS_ARRAY_SIZE];
+  memset(ccs, -1, DEFAULT_ATOMS_ARRAY_SIZE * sizeof(int));
+  size_t num_ccs = 0;
+
+  for (size_t a_idx = 0; a_idx < temp_clone->atoms_count; a_idx++) {
+    if (find_molecule_ccs_dfs(temp_clone, ccs, &num_ccs, a_idx)) {
+      num_ccs++;
+    }
+  }
+
+  split_molecule_ccs(a, node, temp_clone, ccs, num_ccs);
 }
 
 void expand_node(Arena *a, AtomsPallette *atoms, PathwayNode *node,
@@ -393,13 +488,33 @@ void expand_node(Arena *a, AtomsPallette *atoms, PathwayNode *node,
 
   for (size_t i = 0; i < transforms_count; i++) {
     MatchMap matches = {0};
-    memset(matches.pattern_to_target, -1, sizeof(matches.pattern_to_target));
+    memset(matches.pattern_atom_to_target, -1,
+           sizeof(matches.pattern_atom_to_target));
+    memset(matches.pattern_bond_to_target, -1,
+           sizeof(matches.pattern_bond_to_target));
     int matched =
         match_subgraph(node->precursor, transforms[i].pattern, &matches);
     if (!matched)
       continue;
     apply_transform(a, node, &transforms[i], &matches);
     printf("Matched: %s\n", transforms[i].name);
+  }
+
+  for (size_t child_idx = 0; child_idx < node->children_count; child_idx++) {
+    expand_node(a, atoms, node->children[child_idx], transforms,
+                transforms_count, depth - 1);
+  }
+}
+
+void print_pathway(PathwayNode *root, size_t level) {
+  if (root->transform) {
+    printf("[%zu]: %s\n", level, root->transform->name);
+  } else {
+    printf("[%zu]\n", level);
+  }
+  print_molecule(root->precursor);
+  for (size_t i = 0; i < root->children_count; i++) {
+    print_pathway(root->children[i], level + 1);
   }
 }
 
@@ -435,8 +550,8 @@ int main() {
   Transform transforms[] = {
       {.name = "ester bond break",
        .pattern = parse_smiles(&a, &atoms, "ester", "C(=O)O"),
-       .left_fragment = "C(=O)O",
-       .right_fragment = "O"}};
+       .steps = {{.bond_index = 1, .new_order = 0}},
+       .steps_count = 1}};
 
   // We're in principle going to ignore hydrogens, assuming these will take up
   // the missing spots in our molecules. Let's see how this goes.
@@ -467,23 +582,12 @@ int main() {
   Molecule *benzene = parse_smiles(&a, &atoms, "benzene", "C1=CC=CC=C1");
 
   Molecule *ethyl_acetate =
-      parse_smiles(&a, &atoms, "ethyl_acetate", "CC(=O)OCC");
+      parse_smiles(&a, &atoms, "ethyl_acetate", "CC(=O)OCC(=O)CC");
 
   PathwayNode *root = pathway_node_create(&a, ethyl_acetate);
-  expand_node(&a, &atoms, root, transforms, LEN(transforms), 100);
+  expand_node(&a, &atoms, root, transforms, LEN(transforms), 3);
 
-  // MatchMap matches = {0};
-  // memset(matches.pattern_to_target, -1, sizeof(matches.pattern_to_target));
-  // int matched = match_subgraph(ethyl_acetate, transforms[0].pattern,
-  // &matches); if (matched) {
-  //   size_t i = 0;
-  //   int matched_in_target = matches.pattern_to_target[0];
-  //   while (matched_in_target > -1) {
-  //     printf("%zu -> %d\n", i, matched_in_target);
-  //     i++;
-  //     matched_in_target = matches.pattern_to_target[i];
-  //   }
-  // }
+  print_pathway(root, 0);
 
   arena_destroy(&a);
   return 0;
